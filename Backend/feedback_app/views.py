@@ -15,10 +15,11 @@ import random
 import string
 from feedback_app.serializers import LoginSerializer, FeedbackSerializer, AcademicSubjectSerializer, FacultyTeacherSerializer, AcademicAllocationSerializer, StaffUserSerializer
 from feedback_app.models import Feedback_Response, Feedback_SubmissionLog, Academic_Allocation, Faculty_Teacher, AccessGrant
-from django.db.models import Avg, F, Count, Q
+from django.db.models import F, Q
 from functools import wraps
 from feedback_app.auth import generate_jwt, jwt_required, jwt_admin_required, jwt_hod_or_admin_required
 from feedback_app.date_filters import validate_date_range, apply_feedback_date_filter, get_allowed_ranges
+from feedback_app.academic_sessions import normalize_academic_session
 
 ACCESS_GRANT_SALT = "student_feedback_access_grant_v1"
 
@@ -715,9 +716,6 @@ def admin_get_table_data(request, table_name):
         if request.user.role == 'hod' and model.__name__ == 'StaffUser':
             return JsonResponse({"status": "error", "error": "Access denied to sensitive table"}, status=403)
 
-        # Check for no-pagination flag
-        nopaginate = request.GET.get('nopaginate', 'false').lower() == 'true'
-        
         # Get query parameters for sorting and searching
         sort_by = request.GET.get('sort_by')
         order = request.GET.get('order', 'asc')
@@ -729,6 +727,29 @@ def admin_get_table_data(request, table_name):
         
         # Apply Role Filtering
         queryset = apply_role_filters(request.user, queryset, model)
+
+        # Optional canonical academic-session filter. Apply it in SQL before
+        # count, ordering, and slicing so large tables only return one page.
+        session_filter = request.GET.get('session', '').strip()
+        if session_filter:
+            try:
+                session_filter = normalize_academic_session(session_filter)
+            except ValueError as exc:
+                return JsonResponse({'status': 'error', 'error': str(exc)}, status=400)
+
+            model_field_names = {field.name for field in model._meta.get_fields()}
+            if 'AcademicSession' in model_field_names:
+                queryset = queryset.filter(AcademicSession=session_filter)
+            elif 'session' in model_field_names:
+                queryset = queryset.filter(session=session_filter)
+            elif 'AllocationID' in model_field_names:
+                allocation_model = model._meta.get_field('AllocationID').related_model
+                if any(field.name == 'AcademicSession' for field in allocation_model._meta.get_fields()):
+                    queryset = queryset.filter(AllocationID__AcademicSession=session_filter)
+                else:
+                    return JsonResponse({'status': 'error', 'error': 'Academic session filtering is not available for this table.'}, status=400)
+            else:
+                return JsonResponse({'status': 'error', 'error': 'Academic session filtering is not available for this table.'}, status=400)
         
         # Apply Date Filtering for relevant tables
         if request.GET.get('range'):
@@ -777,6 +798,16 @@ def admin_get_table_data(request, table_name):
                     if col == 'all':
                         # Generic search across all fields
                         search_query = Q()
+                        if 'AllocationID' in {field.name for field in model._meta.get_fields()}:
+                            allocation_relation = model._meta.get_field('AllocationID').related_model
+                            allocation_fields = {field.name for field in allocation_relation._meta.get_fields()}
+                            if {'TeacherID', 'SubjectCode'}.issubset(allocation_fields):
+                                search_query |= (
+                                    Q(AllocationID__TeacherID__TeacherID__icontains=val)
+                                    | Q(AllocationID__TeacherID__FullName__icontains=val)
+                                    | Q(AllocationID__SubjectCode__SubjectCode__icontains=val)
+                                    | Q(AllocationID__SubjectCode__SubjectName__icontains=val)
+                                )
                         for field in model._meta.get_fields():
                             if field.is_relation:
                                 if field.many_to_one and field.related_model:
@@ -850,25 +881,23 @@ def admin_get_table_data(request, table_name):
                     queryset = queryset.order_by(f'-{sort_by}')
                 else:
                     queryset = queryset.order_by(sort_by)
+        else:
+            queryset = queryset.order_by(model._meta.pk.name)
 
         # Get total count after filtering
         total = queryset.count()
         
-        if nopaginate:
-            # Get all data
-            page = 1
-            page_size = total if total > 0 else 1
-            total_pages = 1
-        else:
-            # Standard Pagination
-            page = int(request.GET.get('page', 1))
-            page_size = int(request.GET.get('page_size', 50))
-            if page_size < 1: page_size = 10 
-            
-            start = (page - 1) * page_size
-            end = start + page_size
-            queryset = queryset[start:end]
-            total_pages = (total + page_size - 1) // page_size if page_size > 0 else 1
+        try:
+            page = max(1, int(request.GET.get('page', 1)))
+            requested_page_size = int(request.GET.get('page_size', 25))
+        except (TypeError, ValueError):
+            return JsonResponse({'status': 'error', 'error': 'page and page_size must be positive integers.'}, status=400)
+        page_size = min(100, max(1, requested_page_size))
+        total_pages = (total + page_size - 1) // page_size if total else 0
+        if total_pages and page > total_pages:
+            page = total_pages
+        start = (page - 1) * page_size
+        queryset = queryset[start:start + page_size]
             
         # Get field names and metadata
         fields = []
@@ -1390,6 +1419,52 @@ def _std_dev(values):
     variance = sum((x - mean) ** 2 for x in values) / len(values)
     return variance ** 0.5
 
+
+def _add_score_count(counts, value):
+    """Add an integer rating to a compact frequency map instead of a list."""
+    score = float(value)
+    counts[score] = counts.get(score, 0) + 1
+
+
+def _trimmed_mean_from_counts(counts, trim_ratio=0.1):
+    """Match _trimmed_mean while storing only distinct score frequencies."""
+    total = sum(counts.values())
+    if not total:
+        return 0.0
+
+    trimmed_each_side = int(total * trim_ratio)
+    retained = dict(counts)
+    remaining = trimmed_each_side
+    for score in sorted(retained):
+        remove = min(retained[score], remaining)
+        retained[score] -= remove
+        remaining -= remove
+        if not remaining:
+            break
+
+    remaining = trimmed_each_side
+    for score in sorted(retained, reverse=True):
+        remove = min(retained[score], remaining)
+        retained[score] -= remove
+        remaining -= remove
+        if not remaining:
+            break
+
+    kept_count = sum(retained.values())
+    if not kept_count:
+        return sum(score * count for score, count in counts.items()) / total
+    return sum(score * count for score, count in retained.items()) / kept_count
+
+
+def _std_dev_from_counts(counts):
+    """Population standard deviation equivalent to _std_dev for score lists."""
+    total = sum(counts.values())
+    if total < 2:
+        return 0.0
+    mean = sum(score * count for score, count in counts.items()) / total
+    variance = sum((score - mean) ** 2 * count for score, count in counts.items()) / total
+    return variance ** 0.5
+
 def _get_category(avg, response_count, std):
     """
     Category assignment using average + standard deviation + minimum responses.
@@ -1407,6 +1482,51 @@ def _get_category(avg, response_count, std):
         return "Good"
     else:
         return "Need Improvement"
+
+
+def _get_category_explanation(avg, response_count, std, category):
+    """Provide a clear, user-friendly explanation of the teacher's rating."""
+
+    if category == "Insufficient Data":
+        return (
+            f"This report has {response_count} feedback responses. "
+            f"At least {MIN_RESPONSES} responses are needed to provide "
+            "a reliable performance rating."
+        )
+
+    if category == "Excellent":
+        return (
+            "Excellent performance! The average rating is 4.0 or above, "
+            "and student feedback is highly consistent, with a standard "
+            "deviation of 1.0 or less."
+        )
+
+    if category == "Good" and avg >= 4.0:
+        return (
+            "The average rating is 4.0 or above, showing strong performance. "
+            "However, student feedback varies considerably, with a standard "
+            "deviation above 1.0. Greater consistency in student experiences "
+            "would help achieve an Excellent rating."
+        )
+
+    if category == "Good":
+        return (
+            "The average rating is 2.5 or above, indicating good performance. "
+            "However, there is still room to improve and reach the Excellent "
+            "rating level of 4.0."
+        )
+
+    if category == "Need Improvement":
+        return (
+            "The average rating is below 2.5, indicating that improvement "
+            "is needed. Focusing on teaching effectiveness, student engagement, "
+            "and addressing student concerns can help improve performance."
+        )
+
+    return (
+        "The rating reflects the overall evaluation of student feedback "
+        "and the consistency of their responses."
+    )
 
 @csrf_exempt
 @require_GET
@@ -1429,45 +1549,81 @@ def admin_teacher_report(request):
         # Apply Role Filtering
         feedback_qs = apply_role_filters(request.user, feedback_qs, Feedback_Response)
         
-        # Apply Date Filtering
-        try:
-            range_key = request.GET.get('range', 'last_6_months')
-            start_date_str = request.GET.get('start_date')
-            end_date_str = request.GET.get('end_date')
-            
-            start_date, end_date = validate_date_range(request.user, range_key, start_date_str, end_date_str)
-            feedback_qs = apply_feedback_date_filter(feedback_qs, start_date, end_date)
-        except PermissionError as e:
-            return JsonResponse({'status': 'error', 'error': str(e)}, status=403)
-        except ValueError as e:
-            return JsonResponse({'status': 'error', 'error': str(e)}, status=400)
+        academic_session = request.GET.get('session', '').strip()
+        range_key = None
+        start_date = end_date = None
+        if academic_session and academic_session.lower() != 'all':
+            try:
+                academic_session = normalize_academic_session(academic_session)
+            except ValueError as e:
+                return JsonResponse({'status': 'error', 'error': str(e)}, status=400)
+            feedback_qs = feedback_qs.filter(AllocationID__AcademicSession=academic_session)
+        else:
+            # Analytics accepts exactly one active filter. A selected session
+            # (or All Sessions) takes precedence over any stray date parameters.
+            academic_session = 'all' if academic_session.lower() == 'all' else ''
+            try:
+                range_key = request.GET.get('range', 'last_6_months')
+                if range_key:
+                    start_date_str = request.GET.get('start_date')
+                    end_date_str = request.GET.get('end_date')
+                    start_date, end_date = validate_date_range(request.user, range_key, start_date_str, end_date_str)
+                    feedback_qs = apply_feedback_date_filter(feedback_qs, start_date, end_date)
+            except PermissionError as e:
+                return JsonResponse({'status': 'error', 'error': str(e)}, status=403)
+            except ValueError as e:
+                return JsonResponse({'status': 'error', 'error': str(e)}, status=400)
         
-        # Group feedbacks by teacher
-        teacher_groups = feedback_qs.values(
-            teacher_id=F('AllocationID__TeacherID__TeacherID'),
-            full_name=F('AllocationID__TeacherID__FullName')
-        ).annotate(
-            response_count=Count('ResponseID')
-        ).order_by('-response_count')
-
-        report_data = []
         q_fields = ['Q1_Rating', 'Q2_Rating', 'Q3_Rating', 'Q4_Rating', 'Q5_Rating',
                     'Q6_Rating', 'Q7_Rating', 'Q8_Rating', 'Q9_Rating', 'Q10_Rating']
 
-        # Calculate Global Stats for each question
-        global_question_scores = {f'q{i+1}': [] for i in range(10)}
-        all_feedbacks = feedback_qs.values_list(*q_fields)
-        
-        for row in all_feedbacks:
-            for i, val in enumerate(row):
+        # Stream each response once and group metrics in memory. This replaces
+        # the previous per-teacher query loop while retaining the exact trimmed
+        # means and standard-deviation classification logic.
+        global_question_scores = {f'q{i+1}': {} for i in range(10)}
+        teacher_metrics = {}
+        feedback_rows = feedback_qs.values_list(
+            'AllocationID__TeacherID__TeacherID',
+            'AllocationID__TeacherID__FullName',
+            'AllocationID__SubjectCode__SubjectCode',
+            'AllocationID__SubjectCode__SubjectName',
+            *q_fields,
+        ).iterator(chunk_size=2000)
+
+        for row in feedback_rows:
+            teacher_id, full_name, subject_code, subject_name = row[:4]
+            teacher = teacher_metrics.setdefault(teacher_id, {
+                'full_name': full_name,
+                'response_count': 0,
+                'per_question_scores': {f'q{i+1}': {} for i in range(10)},
+                'raw_score_counts': {},
+                'subject_groups': {},
+            })
+            teacher['response_count'] += 1
+            subject = teacher['subject_groups'].setdefault(subject_code, {
+                'subject_code': subject_code,
+                'subject_name': subject_name,
+                'per_question_scores': {f'q{i+1}': {} for i in range(10)},
+                'raw_score_counts': {},
+                'response_count': 0,
+            })
+            subject['response_count'] += 1
+
+            for i, val in enumerate(row[4:]):
                 if val is not None:
-                    global_question_scores[f'q{i+1}'].append(float(val))
+                    score = float(val)
+                    qkey = f'q{i+1}'
+                    _add_score_count(global_question_scores[qkey], score)
+                    _add_score_count(teacher['per_question_scores'][qkey], score)
+                    _add_score_count(teacher['raw_score_counts'], score)
+                    _add_score_count(subject['per_question_scores'][qkey], score)
+                    _add_score_count(subject['raw_score_counts'], score)
                     
         global_question_stats = {}
-        for qkey, scores in global_question_scores.items():
-            if len(scores) > 0:
-                 g_mean = round(_trimmed_mean(scores), 2)
-                 g_std = round(_std_dev(scores), 2)
+        for qkey, score_counts in global_question_scores.items():
+            if score_counts:
+                 g_mean = round(_trimmed_mean_from_counts(score_counts), 2)
+                 g_std = round(_std_dev_from_counts(score_counts), 2)
             else:
                  g_mean = 0.0
                  g_std = 0.0
@@ -1475,6 +1631,24 @@ def admin_teacher_report(request):
                  'mean': g_mean,
                  'std': g_std,
                  'threshold': round(g_mean - g_std, 2)
+            }
+
+        report_data = []
+        teacher_ids = list(teacher_metrics)
+        # Keep assignments in the same role scope as feedback so HODs only see
+        # subjects allocated in their authorized branches.
+        allocation_qs = apply_role_filters(
+            request.user,
+            Academic_Allocation.objects.select_related('SubjectCode', 'TeacherID'),
+            Academic_Allocation,
+        ).filter(TeacherID__TeacherID__in=teacher_ids)
+        assigned_subjects = {}
+        for allocation in allocation_qs.iterator(chunk_size=500):
+            teacher_subjects = assigned_subjects.setdefault(allocation.TeacherID_id, {})
+            subject = allocation.SubjectCode
+            teacher_subjects[subject.SubjectCode] = {
+                'subject_code': subject.SubjectCode,
+                'subject_name': subject.SubjectName,
             }
 
         summary = {
@@ -1486,43 +1660,29 @@ def admin_teacher_report(request):
             'global_question_stats': global_question_stats
         }
 
-        for group in teacher_groups:
-            tid = group['teacher_id']
+        for tid, group in teacher_metrics.items():
             fname = group['full_name']
             rcount = group['response_count']
+            per_question_scores = group['per_question_scores']
+            raw_score_counts = group['raw_score_counts']
+            subject_groups = group['subject_groups']
 
-            # Fetch raw feedback rows for this teacher
-            teacher_feedbacks = feedback_qs.filter(
-                AllocationID__TeacherID__TeacherID=tid
-            ).values_list(*q_fields)
-
-            # Collect per-question raw scores
-            per_question_scores = {f'q{i+1}': [] for i in range(10)}
-            raw_scores = []
-
-            for row in teacher_feedbacks:
-                for i, val in enumerate(row):
-                    if val is not None:
-                        fval = float(val)
-                        per_question_scores[f'q{i+1}'].append(fval)
-                        raw_scores.append(fval)
-
-            if not raw_scores:
+            if not raw_score_counts:
                 continue
 
             # Trimmed mean for overall rating
-            overall_avg = _trimmed_mean(raw_scores)
+            overall_avg = _trimmed_mean_from_counts(raw_score_counts)
 
             # Clamp to valid range
             overall_avg = max(0.0, min(5.0, overall_avg))
 
             # Trimmed mean for each individual question (unweighted, for radar chart)
             question_stats = {}
-            for qkey, scores in per_question_scores.items():
-                question_stats[qkey] = round(_trimmed_mean(scores), 2)
+            for qkey, score_counts in per_question_scores.items():
+                question_stats[qkey] = round(_trimmed_mean_from_counts(score_counts), 2)
 
             # Standard deviation on raw scores (measures rating consistency)
-            std = round(_std_dev(raw_scores), 2)
+            std = round(_std_dev_from_counts(raw_score_counts), 2)
 
             # Confidence factor: penalizes small samples (scales linearly up to 20 responses)
             confidence_factor = min(1.0, rcount / 20.0)
@@ -1530,6 +1690,48 @@ def admin_teacher_report(request):
 
             # Categorize using std_dev-aware logic
             category = _get_category(overall_avg, rcount, std)
+            category_explanation = _get_category_explanation(
+                overall_avg, rcount, std, category
+            )
+
+            # Add zero-response allocated subjects too, so the report can
+            # clearly distinguish missing feedback from an unassigned subject.
+            for subject_code, subject in assigned_subjects.get(tid, {}).items():
+                subject_groups.setdefault(subject_code, {
+                    **subject,
+                    'per_question_scores': {f'q{i+1}': {} for i in range(10)},
+                    'raw_score_counts': {},
+                    'response_count': 0,
+                })
+
+            subject_performance = []
+            for subject in subject_groups.values():
+                subject_raw_score_counts = subject['raw_score_counts']
+                subject_count = subject['response_count']
+                subject_avg = _trimmed_mean_from_counts(subject_raw_score_counts) if subject_raw_score_counts else 0.0
+                subject_avg = max(0.0, min(5.0, subject_avg))
+                subject_std = round(_std_dev_from_counts(subject_raw_score_counts), 2)
+                subject_category = _get_category(subject_avg, subject_count, subject_std)
+                subject_question_stats = {
+                    qkey: round(_trimmed_mean_from_counts(score_counts), 2) if score_counts else 0.0
+                    for qkey, score_counts in subject['per_question_scores'].items()
+                }
+                subject_performance.append({
+                    'subject_code': subject['subject_code'],
+                    'subject_name': subject['subject_name'],
+                    'average_rating': round(subject_avg, 2),
+                    'response_count': subject_count,
+                    'std_deviation': subject_std if subject_count else None,
+                    'rating_consistency': ('High' if subject_std <= 1.0 else 'Low') if subject_count else 'Unavailable',
+                    'consistency_threshold': 1.0,
+                    'minimum_responses': MIN_RESPONSES,
+                    'category': subject_category,
+                    'category_explanation': _get_category_explanation(
+                        subject_avg, subject_count, subject_std, subject_category
+                    ),
+                    'question_stats': subject_question_stats if subject_count else {},
+                })
+            subject_performance.sort(key=lambda item: (item['subject_name'].lower(), item['subject_code']))
             
             if category == "Excellent":
                 summary['excellent'] += 1
@@ -1549,7 +1751,12 @@ def admin_teacher_report(request):
                 'response_count': rcount,
                 'category': category,
                 'std_deviation': std,
-                'question_stats': question_stats
+                'rating_consistency': 'High' if std <= 1.0 else 'Low',
+                'consistency_threshold': 1.0,
+                'minimum_responses': MIN_RESPONSES,
+                'category_explanation': category_explanation,
+                'question_stats': question_stats,
+                'subject_performance': subject_performance,
             })
             
         # Sort report_data by average_rating descending
@@ -1557,11 +1764,12 @@ def admin_teacher_report(request):
 
         return JsonResponse({
             'status': 'ok',
-            'date_range': {
+            'date_range': ({
                 'start_date': start_date.isoformat() if start_date else None,
                 'end_date': end_date.isoformat() if end_date else None,
                 'range_key': range_key
-            },
+            } if range_key else None),
+            'academic_session': academic_session or None,
             'allowed_ranges': get_allowed_ranges(getattr(request.user, 'role', 'hod')),
             'summary': summary,
             'data': report_data
@@ -1580,6 +1788,41 @@ def admin_date_ranges(request):
         'default_range': 'last_6_months'
     })
 
+
+@require_GET
+@jwt_hod_or_admin_required
+def admin_list_academic_sessions(request):
+    """Return the canonical sessions visible to this Admin or HOD."""
+    allocations = apply_role_filters(
+        request.user,
+        Academic_Allocation.objects.all(),
+        Academic_Allocation,
+    )
+    raw_sessions = set(allocations.values_list('AcademicSession', flat=True).distinct())
+
+    grants = AccessGrant.objects.all()
+    if getattr(request.user, 'role', None) == 'hod':
+        grants = grants.filter(branch__in=get_user_branches(request.user))
+    raw_sessions.update(grants.values_list('session', flat=True).distinct())
+
+    sessions = set()
+    for value in raw_sessions:
+        try:
+            sessions.add(normalize_academic_session(value))
+        except ValueError:
+            continue
+
+    ordered_sessions = sorted(
+        sessions,
+        key=lambda item: (int(item.split()[1]), 1 if item.startswith('Jul-Dec') else 0),
+        reverse=True,
+    )
+    return JsonResponse({
+        'status': 'ok',
+        'sessions': ordered_sessions,
+        'default_session': ordered_sessions[0] if ordered_sessions else None,
+    })
+
 @csrf_exempt
 @require_POST
 @jwt_hod_or_admin_required
@@ -1587,7 +1830,10 @@ def admin_generate_access_grant(request):
     """Generate a persistent, secure AccessGrant and return an opaque signed link token"""
     try:
         payload = json.loads(request.body)
-        session = str(payload.get('session', '')).strip()
+        try:
+            session = normalize_academic_session(payload.get('session', ''))
+        except ValueError as exc:
+            return JsonResponse({"status": "error", "error": str(exc)}, status=400)
         branch = str(payload.get('branch', '')).strip()
         year = payload.get('year')
         semester = payload.get('semester')
@@ -1604,6 +1850,25 @@ def admin_generate_access_grant(request):
             allowed_branches = get_user_branches(request.user)
             if branch not in allowed_branches:
                 return JsonResponse({"status": "error", "error": f"Access denied for branch '{branch}'."}, status=403)
+
+        eligible_allocations = apply_role_filters(
+            request.user,
+            Academic_Allocation.objects.filter(
+                AcademicSession=session,
+                TargetBranch__iexact=branch,
+                Target_Year=int(year),
+                Target_Semester=int(semester),
+                Target_Section=int(section),
+            ),
+            Academic_Allocation,
+        )
+        eligible_teacher_count = eligible_allocations.values('TeacherID_id').distinct().count()
+        eligible_subject_count = eligible_allocations.values('SubjectCode_id').distinct().count()
+        if not eligible_teacher_count:
+            return JsonResponse({
+                "status": "error",
+                "error": f"No teacher allocations match {session} for this branch, year, semester, and section. Review the saved allocations before generating a link."
+            }, status=400)
 
         grant = AccessGrant.objects.create(
             session=session,
@@ -1625,6 +1890,8 @@ def admin_generate_access_grant(request):
             "created_at": format_iso_ist(grant.created_at),
             "expires_at": format_iso_ist(grant.expires_at),
             "max_responses": grant.max_responses,
+            "eligible_teacher_count": eligible_teacher_count,
+            "eligible_subject_count": eligible_subject_count,
             "session": grant.session,
             "branch": grant.branch,
             "year": grant.year,
@@ -1662,10 +1929,7 @@ def resolve_feedback_access(request):
 @require_GET
 @jwt_hod_or_admin_required
 def admin_list_access_grants(request):
-    """
-    List Access Grants for Admin (all branches) or HOD (only assigned branches).
-    Retains history/audit records (both active and expired).
-    """
+    """Return a filtered page of grants within the user's allowed branches."""
     try:
         user_role = getattr(request.user, 'role', 'admin')
         
@@ -1673,9 +1937,50 @@ def admin_list_access_grants(request):
         if user_role == 'hod':
             user_branches = get_user_branches(request.user)
             queryset = queryset.filter(branch__in=user_branches)
+
+        session_filter = request.GET.get('session', '').strip()
+        if session_filter:
+            try:
+                session_filter = normalize_academic_session(session_filter)
+            except ValueError as exc:
+                return JsonResponse({'status': 'error', 'error': str(exc)}, status=400)
+            queryset = queryset.filter(session=session_filter)
+
+        search = request.GET.get('q', '').strip()
+        if search:
+            from django.db.models import Q
+            search_query = Q(branch__icontains=search) | Q(session__icontains=search)
+            try:
+                number = int(search)
+                search_query |= Q(year=number) | Q(semester=number) | Q(section=number)
+            except ValueError:
+                pass
+            queryset = queryset.filter(search_query)
+
+        now = timezone.now()
+        live_count = queryset.filter(is_active=True, expires_at__gt=now).count()
+        total_before_status = queryset.count()
+        status_filter = request.GET.get('status', 'all').lower()
+        if status_filter == 'active':
+            queryset = queryset.filter(is_active=True, expires_at__gt=now)
+        elif status_filter == 'expired':
+            from django.db.models import Q
+            queryset = queryset.filter(Q(is_active=False) | Q(expires_at__lte=now))
+
+        try:
+            page = max(1, int(request.GET.get('page', 1)))
+            requested_page_size = int(request.GET.get('page_size', 20))
+        except (TypeError, ValueError):
+            return JsonResponse({'status': 'error', 'error': 'page and page_size must be positive integers.'}, status=400)
+        page_size = min(100, max(1, requested_page_size))
+        total = queryset.count()
+        total_pages = (total + page_size - 1) // page_size if total else 0
+        if total_pages and page > total_pages:
+            page = total_pages
+        start = (page - 1) * page_size
         
         grants = []
-        for g in queryset[:100]:
+        for g in queryset[start:start + page_size]:
             grants.append({
                 'id': g.id,
                 'grant_token': g.grant_token,
@@ -1696,7 +2001,16 @@ def admin_list_access_grants(request):
             
         return JsonResponse({
             'status': 'ok',
-            'grants': grants
+            'grants': grants,
+            'total': total,
+            'page': page,
+            'page_size': page_size,
+            'total_pages': total_pages,
+            'status_counts': {
+                'all': total_before_status,
+                'active': live_count,
+                'expired': total_before_status - live_count,
+            },
         })
     except Exception as e:
         return JsonResponse({'status': 'error', 'error': str(e)}, status=500)
